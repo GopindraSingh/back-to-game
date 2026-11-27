@@ -1,0 +1,964 @@
+//@version=6
+// Smart Money Concepts 40-Stock Order Block Scanner
+// Scanner-only port: detects BigBeluga-style structure OBs and LuxAlgo OBs,
+// then displays the latest confirmed event for each selected stock.
+//
+// Source acknowledgements:
+// BigBeluga Smart Money Concepts: MPL-2.0, © BigBeluga.
+// LuxAlgo Order Block Detector: CC BY-NC-SA 4.0, © LuxAlgo.
+// This combined derivative should be treated in accordance with the source
+// license terms. The LuxAlgo source license is non-commercial/share-alike.
+
+indicator("Smart Money 40-Stock OB Scanner V1.3", shorttitle="SMC 40 OB V1.3", overlay=true, max_bars_back=5000, max_boxes_count=100, max_lines_count=100, dynamic_requests=false)
+
+//=============================================================================
+// SCANNER SETTINGS
+//=============================================================================
+string G_SCAN = "01 - Scanner"
+string scanTf = input.timeframe("3", "Scanner timeframe", group=G_SCAN)
+int scannerHistoryBars = input.int(400, "History bars per stock", minval=150, maxval=1000, group=G_SCAN)
+bool showAlerts = input.bool(true, "Enable new OB alerts", group=G_SCAN)
+bool showPanel = input.bool(true, "Show 40-stock panel", group=G_SCAN)
+string tableSizeInput = input.string("Tiny", "Panel text size", options=["Tiny", "Small", "Normal"], group=G_SCAN)
+
+string G_CHART = "02 - Current Chart Visuals"
+bool showChartOBs = input.bool(true, "Show Order Blocks on current chart", group=G_CHART)
+bool showBBChartOBs = input.bool(true, "Show BigBeluga Order Blocks", group=G_CHART)
+bool showLuxChartOBs = input.bool(true, "Show LuxAlgo Order Blocks", group=G_CHART)
+bool showChartMidlines = input.bool(true, "Show Order Block midpoint", group=G_CHART)
+color chartBullColor = input.color(color.new(#089981, 84), "Bullish zone", group=G_CHART)
+color chartBearColor = input.color(color.new(#f23645, 84), "Bearish zone", group=G_CHART)
+color chartLuxBullColor = input.color(color.new(#26a69a, 88), "Lux bullish zone", group=G_CHART)
+color chartLuxBearColor = input.color(color.new(#ef5350, 88), "Lux bearish zone", group=G_CHART)
+
+//=============================================================================
+// BIGBELUGA SETTINGS - CORE SETTINGS USED BY ITS STRUCTURE / OB ENGINE
+//=============================================================================
+string G_BB = "02 - BigBeluga Structure / OB"
+int bbSwingLength = input.int(5, "Swing length", minval=2, maxval=20, group=G_BB)
+string bbAlgorithm = input.string("Adjusted Points", "Structure algorithm", options=["Extreme Points", "Adjusted Points"], group=G_BB)
+bool bbBuildSweeps = input.bool(true, "Build sweeps", group=G_BB)
+string bbOBConstruction = input.string("Length", "OB construction", options=["Length", "Full"], group=G_BB)
+int bbOBLength = input.int(5, "OB ATR length factor", minval=1, maxval=20, group=G_BB)
+string bbMitigation = input.string("Close", "BB mitigation method", options=["Close", "Wick", "Avg"], group=G_BB)
+int bbMetricLookback = input.int(5, "OBs in volume percentage calculation", minval=1, maxval=20, group=G_BB,
+     tooltip="Matches BigBeluga's Show Last / metric calculation. Latest OB volume is divided by the sum of the latest N active same-direction OB volumes.")
+bool bbHideOverlap = input.bool(true, "Hide overlapping BB order blocks", group=G_BB)
+string bbOverlapPolicy = input.string("Recent", "Overlap policy", options=["Recent", "Old"], group=G_BB)
+bool bbShowBreakers = input.bool(false, "Keep mitigated blocks as breakers", group=G_BB)
+
+//=============================================================================
+// LUXALGO SETTINGS
+//=============================================================================
+string G_LUX = "03 - LuxAlgo Order Blocks"
+int luxLength = input.int(5, "Volume pivot length", minval=1, maxval=20, group=G_LUX)
+string luxMitigation = input.string("Wick", "LuxAlgo mitigation", options=["Wick", "Close"], group=G_LUX)
+
+//=============================================================================
+// 40 STOCKS - SAME STARTING UNIVERSE AS THE PREVIOUS 40-STOCK SCANNER
+//=============================================================================
+string G_BANK = "04 - NIFTY BANK (14 stocks)"
+string sym01 = input.symbol("NSE:HDFCBANK", "01 - HDFC Bank", group=G_BANK)
+string sym02 = input.symbol("NSE:ICICIBANK", "02 - ICICI Bank", group=G_BANK)
+string sym03 = input.symbol("NSE:SBIN", "03 - State Bank of India", group=G_BANK)
+string sym04 = input.symbol("NSE:KOTAKBANK", "04 - Kotak Mahindra Bank", group=G_BANK)
+string sym05 = input.symbol("NSE:AXISBANK", "05 - Axis Bank", group=G_BANK)
+string sym06 = input.symbol("NSE:PNB", "06 - Punjab National Bank", group=G_BANK)
+string sym07 = input.symbol("NSE:UNIONBANK", "07 - Union Bank of India", group=G_BANK)
+string sym08 = input.symbol("NSE:BANKBARODA", "08 - Bank of Baroda", group=G_BANK)
+string sym09 = input.symbol("NSE:CANBK", "09 - Canara Bank", group=G_BANK)
+string sym10 = input.symbol("NSE:FEDERALBNK", "10 - Federal Bank", group=G_BANK)
+string sym11 = input.symbol("NSE:AUBANK", "11 - AU Small Finance Bank", group=G_BANK)
+string sym12 = input.symbol("NSE:INDUSINDBK", "12 - IndusInd Bank", group=G_BANK)
+string sym13 = input.symbol("NSE:IDFCFIRSTB", "13 - IDFC First Bank", group=G_BANK)
+string sym14 = input.symbol("NSE:YESBANK", "14 - Yes Bank", group=G_BANK)
+
+string G_N50 = "05 - NIFTY 50 Picks (10 stocks)"
+string sym15 = input.symbol("NSE:RELIANCE", "15 - Reliance Industries", group=G_N50)
+string sym16 = input.symbol("NSE:BHARTIARTL", "16 - Bharti Airtel", group=G_N50)
+string sym17 = input.symbol("NSE:LT", "17 - Larsen and Toubro", group=G_N50)
+string sym18 = input.symbol("NSE:INFY", "18 - Infosys", group=G_N50)
+string sym19 = input.symbol("NSE:TCS", "19 - TCS", group=G_N50)
+string sym20 = input.symbol("NSE:M&M", "20 - Mahindra and Mahindra", group=G_N50)
+string sym21 = input.symbol("NSE:BAJFINANCE", "21 - Bajaj Finance", group=G_N50)
+string sym22 = input.symbol("NSE:ITC", "22 - ITC", group=G_N50)
+string sym23 = input.symbol("NSE:TITAN", "23 - Titan", group=G_N50)
+string sym24 = input.symbol("NSE:SUNPHARMA", "24 - Sun Pharma", group=G_N50)
+
+string G_SECTOR = "06 - Cross-Sector Picks (16 stocks)"
+string sym25 = input.symbol("NSE:ADANIPOWER", "25 - Adani Power", group=G_SECTOR)
+string sym26 = input.symbol("NSE:HAL", "26 - HAL", group=G_SECTOR)
+string sym27 = input.symbol("NSE:DIVISLAB", "27 - Divi's Laboratories", group=G_SECTOR)
+string sym28 = input.symbol("NSE:HINDZINC", "28 - Hindustan Zinc", group=G_SECTOR)
+string sym29 = input.symbol("NSE:DMART", "29 - Avenue Supermarts", group=G_SECTOR)
+string sym30 = input.symbol("NSE:TVSMOTOR", "30 - TVS Motor", group=G_SECTOR)
+string sym31 = input.symbol("NSE:IOC", "31 - Indian Oil", group=G_SECTOR)
+string sym32 = input.symbol("NSE:WIPRO", "32 - Wipro", group=G_SECTOR)
+string sym33 = input.symbol("NSE:DLF", "33 - DLF", group=G_SECTOR)
+string sym34 = input.symbol("NSE:MOTHERSON", "34 - Samvardhana Motherson", group=G_SECTOR)
+string sym35 = input.symbol("NSE:SOLARINDS", "35 - Solar Industries", group=G_SECTOR)
+string sym36 = input.symbol("NSE:BRITANNIA", "36 - Britannia", group=G_SECTOR)
+string sym37 = input.symbol("NSE:AMBUJACEM", "37 - Ambuja Cements", group=G_SECTOR)
+string sym38 = input.symbol("NSE:ZYDUSLIFE", "38 - Zydus Lifesciences", group=G_SECTOR)
+string sym39 = input.symbol("NSE:INDIGO", "39 - InterGlobe Aviation", group=G_SECTOR)
+string sym40 = input.symbol("NSE:POLYCAB", "40 - Polycab India", group=G_SECTOR)
+
+array<string> scanSymbols = array.from(sym01, sym02, sym03, sym04, sym05, sym06, sym07, sym08, sym09, sym10,
+     sym11, sym12, sym13, sym14, sym15, sym16, sym17, sym18, sym19, sym20,
+     sym21, sym22, sym23, sym24, sym25, sym26, sym27, sym28, sym29, sym30,
+     sym31, sym32, sym33, sym34, sym35, sym36, sym37, sym38, sym39, sym40)
+
+//=============================================================================
+// DATA TYPES
+//=============================================================================
+type BBStructure
+    int zn = na
+    float zz = na
+    float bos = na
+    float choch = na
+    int loc = na
+    int temp = na
+    int trend = 0
+    int start = 0
+    float main = na
+    int xloc = na
+    bool upsweep = false
+    bool dnsweep = false
+    string txt = ""
+
+type OBRecord
+    bool bull
+    float top
+    float bottom
+    float avg
+    int originTime
+    float vol
+    bool isBreaker
+    int breakTime
+
+type ScanPacket
+    bool bbBull
+    bool bbBear
+    float bbPercent
+    bool luxBull
+    bool luxBear
+    int eventTime
+    float bbBullTop
+    float bbBullBottom
+    int bbBullOrigin
+    bool bbBullBreaker
+    float bbBearTop
+    float bbBearBottom
+    int bbBearOrigin
+    bool bbBearBreaker
+    float luxBullTop
+    float luxBullBottom
+    int luxBullOrigin
+    float luxBearTop
+    float luxBearBottom
+    int luxBearOrigin
+
+//=============================================================================
+// HELPER FUNCTIONS - BIGBELUGA ORDER BLOCK RECORDS
+//=============================================================================
+f_findIndex(bool useMax, int startLoc, bool useOB) =>
+    int result = 0
+    if not na(startLoc)
+        int distance = math.max(0, bar_index - startLoc)
+        int lastOffset = math.min(distance > 1 ? distance - 1 : distance, 4997)
+        float extreme = useMax ? -1.0e20 : 1.0e20
+        if lastOffset >= 0
+            for j = 0 to lastOffset
+                if useMax
+                    extreme := math.max(extreme, high[j])
+                    if extreme == high[j]
+                        result := j
+                else
+                    extreme := math.min(extreme, low[j])
+                    if extreme == low[j]
+                        result := j
+        if useOB and result < 4998 and result + 1 <= bar_index
+            bool usePrevious = useMax ? high[result + 1] > high[result] : low[result + 1] < low[result]
+            if usePrevious
+                result += 1
+    result
+
+f_addBB(array<OBRecord> blocks, bool bull, float boundary, int idx) =>
+    float blockTop = bull ? boundary : high[idx]
+    float blockBottom = bull ? low[idx] : boundary
+    OBRecord record = OBRecord.new(bull, blockTop, blockBottom, math.avg(blockTop, blockBottom), time[idx], volume[idx], false, na)
+    array.unshift(blocks, record)
+    if array.size(blocks) > 60
+        array.pop(blocks)
+        0
+    0
+
+// IMPORTANT: Every conditional branch in this mutating function ends with
+// an integer sentinel. array.remove() returns an OBRecord, while field
+// assignments such as breakTime := time return an integer. Leaving either
+// as the implicit value of an if-block causes Pine compiler error CE10235.
+f_updateBBMitigation(array<OBRecord> blocks, bool bull) =>
+    if array.size(blocks) > 0
+        for i = array.size(blocks) - 1 to 0
+            OBRecord item = array.get(blocks, i)
+            if not item.isBreaker
+                bool hit = bull ?
+                     (bbMitigation == "Close" ? math.min(close, open) < item.bottom : bbMitigation == "Wick" ? low < item.bottom : low < item.avg) :
+                     (bbMitigation == "Close" ? math.max(close, open) > item.top : bbMitigation == "Wick" ? high > item.top : high > item.avg)
+                if hit
+                    if bbShowBreakers
+                        item.isBreaker := true
+                        item.breakTime := time
+                        0
+                    else
+                        array.remove(blocks, i)
+                        0
+                    0
+                else
+                    0
+                0
+            else
+                bool breakerInvalid = bull ?
+                     (bbMitigation == "Close" ? math.max(close, open) > item.top : bbMitigation == "Wick" ? high > item.top : high > item.avg) :
+                     (bbMitigation == "Close" ? math.min(close, open) < item.bottom : bbMitigation == "Wick" ? low < item.bottom : low < item.avg)
+                if breakerInvalid
+                    array.remove(blocks, i)
+                    0
+                else
+                    0
+                0
+    0
+
+f_overlaps(OBRecord a, OBRecord b) =>
+    math.max(a.bottom, b.bottom) < math.min(a.top, b.top)
+
+f_pruneSameSide(array<OBRecord> blocks, bool keepRecent) =>
+    if array.size(blocks) > 1
+        for i = array.size(blocks) - 1 to 1
+            OBRecord older = array.get(blocks, i)
+            OBRecord newest = array.get(blocks, 0)
+            if f_overlaps(older, newest)
+                array.remove(blocks, keepRecent ? i : 0)
+                0
+            else
+                0
+        0
+    0
+
+f_pruneCrossSide(array<OBRecord> first, array<OBRecord> second, bool keepRecent) =>
+    if array.size(first) > 0 and array.size(second) > 0
+        for i = array.size(first) - 1 to 0
+            if array.size(first) > 0 and array.size(second) > 0
+                OBRecord candidate = array.get(first, i)
+                OBRecord otherNewest = array.get(second, 0)
+                if f_overlaps(candidate, otherNewest)
+                    int removeIndex = keepRecent ? 0 : i
+                    if removeIndex < array.size(first)
+                        array.remove(first, removeIndex)
+                        0
+                    else
+                        0
+                    0
+                else
+                    0
+            else
+                0
+        0
+    0
+
+f_bbMetricPercent(array<OBRecord> blocks, int lookback) =>
+    float result = na
+    int count = math.min(lookback, array.size(blocks))
+    if count > 0
+        float totalVolume = 0.0
+        for j = 0 to count - 1
+            OBRecord volumeItem = array.get(blocks, j)
+            totalVolume += volumeItem.vol
+        OBRecord newestItem = array.get(blocks, 0)
+        float latestVolume = newestItem.vol
+        result := totalVolume > 0 ? math.floor(latestVolume / totalVolume * 100.0) : na
+    result
+
+//=============================================================================
+// PER-STOCK SCANNER ENGINE
+// BigBeluga's non-visual market-structure state machine is used to create OBs.
+// The visual drawing routines are intentionally omitted from this scanner.
+//=============================================================================
+f_scanPacket() =>
+    // Persistent BigBeluga market structure state for this request context.
+    var BBStructure ms = BBStructure.new()
+    var array<OBRecord> bbBullBlocks = array.new<OBRecord>()
+    var array<OBRecord> bbBearBlocks = array.new<OBRecord>()
+    var array<int> pivotHighBars = array.new_int(1, na)
+    var array<int> pivotLowBars = array.new_int(1, na)
+    var array<float> pivotHighPrices = array.new_float(1, na)
+    var array<float> pivotLowPrices = array.new_float(1, na)
+
+    bool bbBullCreated = false
+    bool bbBearCreated = false
+
+    // BigBeluga's OB sizing ATR: ATR(200) scaled by its Length factor.
+    float bbAtr = ta.atr(200) * (bbOBLength / 5.0)
+
+    // Values used by the source structure() function to find the OB candle.
+    int idBull = f_findIndex(false, ms.loc, true)
+    int idBear = f_findIndex(true, ms.loc, true)
+    float bearBoundary = bbOBConstruction == "Length" ?
+         ((high[idBear] - bbAtr[idBear]) < low[idBear] ? low[idBear] : high[idBear] - bbAtr[idBear]) : low[idBear]
+    float bullBoundary = bbOBConstruction == "Length" ?
+         ((low[idBull] + bbAtr[idBull]) > high[idBull] ? high[idBull] : low[idBull] + bbAtr[idBull]) : high[idBull]
+
+    // Confirmed pivots and adjusted-points candidates.
+    float ph = ta.pivothigh(high, bbSwingLength, bbSwingLength)
+    float pl = ta.pivotlow(low, bbSwingLength, bbSwingLength)
+    if not na(ph)
+        array.unshift(pivotHighBars, bar_index[bbSwingLength])
+        array.unshift(pivotHighPrices, high[bbSwingLength])
+    if not na(pl)
+        array.unshift(pivotLowBars, bar_index[bbSwingLength])
+        array.unshift(pivotLowPrices, low[bbSwingLength])
+    if array.size(pivotHighPrices) > 0 and high > array.get(pivotHighPrices, 0)
+        array.clear(pivotHighPrices)
+        array.clear(pivotHighBars)
+    if array.size(pivotLowPrices) > 0 and low < array.get(pivotLowPrices, 0)
+        array.clear(pivotLowPrices)
+        array.clear(pivotLowBars)
+
+    // Track local extremes used by BigBeluga's cross-up / cross-down flags.
+    var float localUp = na
+    var float localDown = na
+    bool crossUp = false
+    bool crossDown = false
+    if na(localUp)
+        localUp := high
+    if na(localDown)
+        localDown := low
+    if high > localUp
+        localUp := high
+        localDown := low
+        crossUp := true
+    if low < localDown
+        localUp := high
+        localDown := low
+        crossDown := true
+
+    if ms.start == 0
+        ms := BBStructure.new(bar_index, na, high, low, bar_index, bar_index, 0, 1, na, bar_index, false, false, "")
+
+    ms.upsweep := false
+    ms.dnsweep := false
+
+    // Initial structure range.
+    if ms.start == 1
+        if low <= ms.choch and close >= ms.choch and bbBuildSweeps
+            ms.dnsweep := true
+            ms.choch := low
+            ms.xloc := bar_index
+        else if high >= ms.bos and close <= ms.bos and bbBuildSweeps
+            ms.upsweep := true
+            ms.bos := high
+            ms.xloc := bar_index
+        else if close <= ms.choch
+            ms.txt := "choch"
+            f_addBB(bbBullBlocks, true, bullBoundary, idBull)
+            bbBullCreated := true
+            ms.trend := -1
+            ms.choch := ms.bos
+            ms.bos := na
+            ms.start := 2
+            ms.loc := bar_index
+            ms.main := low
+            ms.temp := ms.loc
+            ms.xloc := bar_index
+        else if close >= ms.bos
+            ms.txt := "choch"
+            f_addBB(bbBearBlocks, false, bearBoundary, idBear)
+            bbBearCreated := true
+            ms.trend := 1
+            ms.bos := na
+            ms.start := 2
+            ms.loc := bar_index
+            ms.main := high
+            ms.temp := ms.loc
+            ms.xloc := bar_index
+
+    // Mature structure state: preserve BigBeluga's BOS / CHoCH transition logic.
+    if ms.start == 2
+        if ms.trend == -1
+            if low <= ms.main
+                ms.main := low
+                ms.temp := bar_index
+
+            if (bar_index % bbSwingLength) * 2 == 0
+                if not na(ms.bos) and bbAlgorithm == "Adjusted Points" and array.size(pivotHighPrices) > 0
+                    if array.get(pivotHighPrices, 0) < ms.choch
+                        ms.choch := array.get(pivotHighPrices, 0)
+                        ms.loc := array.get(pivotHighBars, 0)
+                        ms.xloc := array.get(pivotHighBars, 0)
+                        ms.temp := array.get(pivotHighBars, 0)
+
+            if na(ms.bos) and crossUp and close > open and close[1] > open[1]
+                ms.bos := ms.main
+                ms.loc := ms.temp
+                ms.xloc := ms.loc
+
+            if not na(ms.bos)
+                if low <= ms.bos and close >= ms.bos and bbBuildSweeps
+                    ms.dnsweep := true
+                    ms.bos := low
+                    ms.xloc := bar_index
+                else if close <= ms.bos
+                    ms.txt := "bos"
+                    ms.zz := ms.bos
+                    ms.zn := bar_index
+                    f_addBB(bbBearBlocks, false, bearBoundary, idBear)
+                    bbBearCreated := true
+                    int idx = f_findIndex(true, ms.loc, false)
+                    ms.xloc := bar_index
+                    ms.bos := na
+                    ms.choch := high[idx]
+                    ms.loc := bar_index[idx]
+
+            if high >= ms.choch and close <= ms.choch and bbBuildSweeps
+                ms.upsweep := true
+                ms.choch := high
+                ms.xloc := bar_index
+            else if close >= ms.choch
+                ms.txt := "choch"
+                ms.zz := ms.choch
+                ms.zn := bar_index
+                f_addBB(bbBullBlocks, true, bullBoundary, idBull)
+                bbBullCreated := true
+                int idx = f_findIndex(false, ms.loc, false)
+                if na(ms.bos)
+                    ms.choch := low[idx]
+                else
+                    ms.choch := ms.bos
+                ms.bos := na
+                ms.main := high
+                ms.trend := 1
+                ms.loc := bar_index
+                ms.xloc := bar_index
+                ms.temp := ms.loc
+
+        else if ms.trend == 1
+            if high >= ms.main
+                ms.main := high
+                ms.temp := bar_index
+
+            if na(ms.bos) and crossDown and close < open and close[1] < open[1]
+                ms.bos := ms.main
+                ms.loc := ms.temp
+                ms.xloc := ms.loc
+
+            if (bar_index % bbSwingLength) * 2 == 0
+                if not na(ms.bos) and bbAlgorithm == "Adjusted Points" and array.size(pivotLowPrices) > 0
+                    if array.get(pivotLowPrices, 0) > ms.choch
+                        ms.choch := array.get(pivotLowPrices, 0)
+                        ms.loc := array.get(pivotLowBars, 0)
+                        ms.xloc := array.get(pivotLowBars, 0)
+                        ms.temp := array.get(pivotLowBars, 0)
+
+            if not na(ms.bos)
+                if high >= ms.bos and close <= ms.bos and bbBuildSweeps
+                    ms.upsweep := true
+                    ms.bos := high
+                    ms.xloc := bar_index
+                else if close >= ms.bos
+                    ms.txt := "bos"
+                    ms.zz := ms.bos
+                    ms.zn := bar_index
+                    f_addBB(bbBullBlocks, true, bullBoundary, idBull)
+                    bbBullCreated := true
+                    int idx = f_findIndex(false, ms.loc, false)
+                    ms.xloc := bar_index
+                    ms.bos := na
+                    ms.choch := low[idx]
+                    ms.loc := bar_index[idx]
+
+            if low <= ms.choch and close >= ms.choch and bbBuildSweeps
+                ms.dnsweep := true
+                ms.choch := low
+                ms.xloc := bar_index
+            else if close <= ms.choch
+                ms.txt := "choch"
+                ms.zz := ms.choch
+                ms.zn := bar_index
+                f_addBB(bbBearBlocks, false, bearBoundary, idBear)
+                bbBearCreated := true
+                int idx = f_findIndex(true, ms.loc, false)
+                if na(ms.bos)
+                    ms.choch := high[idx]
+                else
+                    ms.choch := ms.bos
+                ms.bos := na
+                ms.main := low
+                ms.trend := -1
+                ms.loc := bar_index
+                ms.temp := ms.loc
+                ms.xloc := bar_index
+
+    // Mitigate active BB blocks and apply the source's default recent-overlap preference.
+    f_updateBBMitigation(bbBullBlocks, true)
+    f_updateBBMitigation(bbBearBlocks, false)
+    if bbHideOverlap
+        f_pruneSameSide(bbBullBlocks, bbOverlapPolicy == "Recent")
+        f_pruneSameSide(bbBearBlocks, bbOverlapPolicy == "Recent")
+        f_pruneCrossSide(bbBullBlocks, bbBearBlocks, bbOverlapPolicy == "Recent")
+        f_pruneCrossSide(bbBearBlocks, bbBullBlocks, bbOverlapPolicy == "Recent")
+
+    float bbPercent = na
+    if bbBullCreated
+        bbPercent := f_bbMetricPercent(bbBullBlocks, bbMetricLookback)
+    else if bbBearCreated
+        bbPercent := f_bbMetricPercent(bbBearBlocks, bbMetricLookback)
+
+    //=============================================================================
+    // LUXALGO ORDER BLOCK DETECTOR - signal logic without its drawing routines
+    //=============================================================================
+    var int luxOs = 0
+    var array<float> luxBullTops = array.new_float()
+    var array<float> luxBullBottoms = array.new_float()
+    var array<int> luxBullTimes = array.new_int()
+    var array<float> luxBearTops = array.new_float()
+    var array<float> luxBearBottoms = array.new_float()
+    var array<int> luxBearTimes = array.new_int()
+
+    float luxUpper = ta.highest(luxLength)
+    float luxLower = ta.lowest(luxLength)
+    luxOs := high[luxLength] > luxUpper ? 0 : low[luxLength] < luxLower ? 1 : nz(luxOs[1], 0)
+    float luxTargetBull = luxMitigation == "Close" ? ta.lowest(close, luxLength) : luxLower
+    float luxTargetBear = luxMitigation == "Close" ? ta.highest(close, luxLength) : luxUpper
+    float volumePivot = ta.pivothigh(volume, luxLength, luxLength)
+
+    bool luxBullCreated = not na(volumePivot) and luxOs == 1
+    bool luxBearCreated = not na(volumePivot) and luxOs == 0
+
+    if luxBullCreated
+        array.unshift(luxBullTops, hl2[luxLength])
+        array.unshift(luxBullBottoms, low[luxLength])
+        array.unshift(luxBullTimes, time[luxLength])
+    if luxBearCreated
+        array.unshift(luxBearTops, high[luxLength])
+        array.unshift(luxBearBottoms, hl2[luxLength])
+        array.unshift(luxBearTimes, time[luxLength])
+
+    if array.size(luxBullBottoms) > 0
+        for i = array.size(luxBullBottoms) - 1 to 0
+            if luxTargetBull < array.get(luxBullBottoms, i)
+                array.remove(luxBullTops, i)
+                array.remove(luxBullBottoms, i)
+                array.remove(luxBullTimes, i)
+    if array.size(luxBearTops) > 0
+        for i = array.size(luxBearTops) - 1 to 0
+            if luxTargetBear > array.get(luxBearTops, i)
+                array.remove(luxBearTops, i)
+                array.remove(luxBearBottoms, i)
+                array.remove(luxBearTimes, i)
+
+    // Export the newest surviving OB from each detector/direction. These scalar
+    // fields are also used by a separate chart-context call to draw zones on the
+    // currently open symbol; they do not create drawings inside request.security.
+    float bbBullTopOut = na
+    float bbBullBottomOut = na
+    int bbBullOriginOut = na
+    bool bbBullBreakerOut = false
+    if array.size(bbBullBlocks) > 0
+        OBRecord rec = array.get(bbBullBlocks, 0)
+        bbBullTopOut := rec.top
+        bbBullBottomOut := rec.bottom
+        bbBullOriginOut := rec.originTime
+        bbBullBreakerOut := rec.isBreaker
+
+    float bbBearTopOut = na
+    float bbBearBottomOut = na
+    int bbBearOriginOut = na
+    bool bbBearBreakerOut = false
+    if array.size(bbBearBlocks) > 0
+        OBRecord rec = array.get(bbBearBlocks, 0)
+        bbBearTopOut := rec.top
+        bbBearBottomOut := rec.bottom
+        bbBearOriginOut := rec.originTime
+        bbBearBreakerOut := rec.isBreaker
+
+    float luxBullTopOut = na
+    float luxBullBottomOut = na
+    int luxBullOriginOut = na
+    if array.size(luxBullTops) > 0
+        luxBullTopOut := array.get(luxBullTops, 0)
+        luxBullBottomOut := array.get(luxBullBottoms, 0)
+        luxBullOriginOut := array.get(luxBullTimes, 0)
+
+    float luxBearTopOut = na
+    float luxBearBottomOut = na
+    int luxBearOriginOut = na
+    if array.size(luxBearTops) > 0
+        luxBearTopOut := array.get(luxBearTops, 0)
+        luxBearBottomOut := array.get(luxBearBottoms, 0)
+        luxBearOriginOut := array.get(luxBearTimes, 0)
+
+    // Return confirmed bar event pulses. The outer chart layer stores the latest
+    // event in the table only after the scanner timeframe bar has closed.
+    int detectedTime = (bbBullCreated or bbBearCreated or luxBullCreated or luxBearCreated) ? time_close : na
+    ScanPacket.new(bbBullCreated, bbBearCreated, bbPercent, luxBullCreated, luxBearCreated, detectedTime,
+         bbBullTopOut, bbBullBottomOut, bbBullOriginOut, bbBullBreakerOut,
+         bbBearTopOut, bbBearBottomOut, bbBearOriginOut, bbBearBreakerOut,
+         luxBullTopOut, luxBullBottomOut, luxBullOriginOut,
+         luxBearTopOut, luxBearBottomOut, luxBearOriginOut)
+
+//=============================================================================
+// TIMEFRAME SAFETY
+// Use the same chart and scan timeframe so every 3-minute event is captured.
+//=============================================================================
+if barstate.isfirst and timeframe.period != scanTf
+    runtime.error("Set the chart timeframe to " + scanTf + " to match the 40-stock scanner timeframe.")
+
+//=============================================================================
+// 40 INDEPENDENT REQUESTS - ONE REQUEST PER STOCK, BOTH DETECTORS INSIDE EACH
+//=============================================================================
+ScanPacket p01 = request.security(sym01, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p02 = request.security(sym02, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p03 = request.security(sym03, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p04 = request.security(sym04, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p05 = request.security(sym05, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p06 = request.security(sym06, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p07 = request.security(sym07, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p08 = request.security(sym08, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p09 = request.security(sym09, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p10 = request.security(sym10, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p11 = request.security(sym11, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p12 = request.security(sym12, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p13 = request.security(sym13, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p14 = request.security(sym14, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p15 = request.security(sym15, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p16 = request.security(sym16, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p17 = request.security(sym17, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p18 = request.security(sym18, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p19 = request.security(sym19, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p20 = request.security(sym20, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p21 = request.security(sym21, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p22 = request.security(sym22, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p23 = request.security(sym23, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p24 = request.security(sym24, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p25 = request.security(sym25, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p26 = request.security(sym26, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p27 = request.security(sym27, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p28 = request.security(sym28, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p29 = request.security(sym29, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p30 = request.security(sym30, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p31 = request.security(sym31, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p32 = request.security(sym32, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p33 = request.security(sym33, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p34 = request.security(sym34, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p35 = request.security(sym35, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p36 = request.security(sym36, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p37 = request.security(sym37, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p38 = request.security(sym38, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p39 = request.security(sym39, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+ScanPacket p40 = request.security(sym40, scanTf, f_scanPacket(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true, calc_bars_count=scannerHistoryBars)
+
+//=============================================================================
+// NORMALIZE THE 40 REQUEST RESULTS INTO ARRAYS FOR TABLE + ALERT DISPATCH
+//=============================================================================
+array<bool> bbBullEvents = array.from(
+    not na(p01) ? p01.bbBull : false, not na(p02) ? p02.bbBull : false, not na(p03) ? p03.bbBull : false, not na(p04) ? p04.bbBull : false,
+    not na(p05) ? p05.bbBull : false, not na(p06) ? p06.bbBull : false, not na(p07) ? p07.bbBull : false, not na(p08) ? p08.bbBull : false,
+    not na(p09) ? p09.bbBull : false, not na(p10) ? p10.bbBull : false, not na(p11) ? p11.bbBull : false, not na(p12) ? p12.bbBull : false,
+    not na(p13) ? p13.bbBull : false, not na(p14) ? p14.bbBull : false, not na(p15) ? p15.bbBull : false, not na(p16) ? p16.bbBull : false,
+    not na(p17) ? p17.bbBull : false, not na(p18) ? p18.bbBull : false, not na(p19) ? p19.bbBull : false, not na(p20) ? p20.bbBull : false,
+    not na(p21) ? p21.bbBull : false, not na(p22) ? p22.bbBull : false, not na(p23) ? p23.bbBull : false, not na(p24) ? p24.bbBull : false,
+    not na(p25) ? p25.bbBull : false, not na(p26) ? p26.bbBull : false, not na(p27) ? p27.bbBull : false, not na(p28) ? p28.bbBull : false,
+    not na(p29) ? p29.bbBull : false, not na(p30) ? p30.bbBull : false, not na(p31) ? p31.bbBull : false, not na(p32) ? p32.bbBull : false,
+    not na(p33) ? p33.bbBull : false, not na(p34) ? p34.bbBull : false, not na(p35) ? p35.bbBull : false, not na(p36) ? p36.bbBull : false,
+    not na(p37) ? p37.bbBull : false, not na(p38) ? p38.bbBull : false, not na(p39) ? p39.bbBull : false, not na(p40) ? p40.bbBull : false
+)
+array<bool> bbBearEvents = array.from(
+    not na(p01) ? p01.bbBear : false, not na(p02) ? p02.bbBear : false, not na(p03) ? p03.bbBear : false, not na(p04) ? p04.bbBear : false,
+    not na(p05) ? p05.bbBear : false, not na(p06) ? p06.bbBear : false, not na(p07) ? p07.bbBear : false, not na(p08) ? p08.bbBear : false,
+    not na(p09) ? p09.bbBear : false, not na(p10) ? p10.bbBear : false, not na(p11) ? p11.bbBear : false, not na(p12) ? p12.bbBear : false,
+    not na(p13) ? p13.bbBear : false, not na(p14) ? p14.bbBear : false, not na(p15) ? p15.bbBear : false, not na(p16) ? p16.bbBear : false,
+    not na(p17) ? p17.bbBear : false, not na(p18) ? p18.bbBear : false, not na(p19) ? p19.bbBear : false, not na(p20) ? p20.bbBear : false,
+    not na(p21) ? p21.bbBear : false, not na(p22) ? p22.bbBear : false, not na(p23) ? p23.bbBear : false, not na(p24) ? p24.bbBear : false,
+    not na(p25) ? p25.bbBear : false, not na(p26) ? p26.bbBear : false, not na(p27) ? p27.bbBear : false, not na(p28) ? p28.bbBear : false,
+    not na(p29) ? p29.bbBear : false, not na(p30) ? p30.bbBear : false, not na(p31) ? p31.bbBear : false, not na(p32) ? p32.bbBear : false,
+    not na(p33) ? p33.bbBear : false, not na(p34) ? p34.bbBear : false, not na(p35) ? p35.bbBear : false, not na(p36) ? p36.bbBear : false,
+    not na(p37) ? p37.bbBear : false, not na(p38) ? p38.bbBear : false, not na(p39) ? p39.bbBear : false, not na(p40) ? p40.bbBear : false
+)
+array<bool> luxBullEvents = array.from(
+    not na(p01) ? p01.luxBull : false, not na(p02) ? p02.luxBull : false, not na(p03) ? p03.luxBull : false, not na(p04) ? p04.luxBull : false,
+    not na(p05) ? p05.luxBull : false, not na(p06) ? p06.luxBull : false, not na(p07) ? p07.luxBull : false, not na(p08) ? p08.luxBull : false,
+    not na(p09) ? p09.luxBull : false, not na(p10) ? p10.luxBull : false, not na(p11) ? p11.luxBull : false, not na(p12) ? p12.luxBull : false,
+    not na(p13) ? p13.luxBull : false, not na(p14) ? p14.luxBull : false, not na(p15) ? p15.luxBull : false, not na(p16) ? p16.luxBull : false,
+    not na(p17) ? p17.luxBull : false, not na(p18) ? p18.luxBull : false, not na(p19) ? p19.luxBull : false, not na(p20) ? p20.luxBull : false,
+    not na(p21) ? p21.luxBull : false, not na(p22) ? p22.luxBull : false, not na(p23) ? p23.luxBull : false, not na(p24) ? p24.luxBull : false,
+    not na(p25) ? p25.luxBull : false, not na(p26) ? p26.luxBull : false, not na(p27) ? p27.luxBull : false, not na(p28) ? p28.luxBull : false,
+    not na(p29) ? p29.luxBull : false, not na(p30) ? p30.luxBull : false, not na(p31) ? p31.luxBull : false, not na(p32) ? p32.luxBull : false,
+    not na(p33) ? p33.luxBull : false, not na(p34) ? p34.luxBull : false, not na(p35) ? p35.luxBull : false, not na(p36) ? p36.luxBull : false,
+    not na(p37) ? p37.luxBull : false, not na(p38) ? p38.luxBull : false, not na(p39) ? p39.luxBull : false, not na(p40) ? p40.luxBull : false
+)
+array<bool> luxBearEvents = array.from(
+    not na(p01) ? p01.luxBear : false, not na(p02) ? p02.luxBear : false, not na(p03) ? p03.luxBear : false, not na(p04) ? p04.luxBear : false,
+    not na(p05) ? p05.luxBear : false, not na(p06) ? p06.luxBear : false, not na(p07) ? p07.luxBear : false, not na(p08) ? p08.luxBear : false,
+    not na(p09) ? p09.luxBear : false, not na(p10) ? p10.luxBear : false, not na(p11) ? p11.luxBear : false, not na(p12) ? p12.luxBear : false,
+    not na(p13) ? p13.luxBear : false, not na(p14) ? p14.luxBear : false, not na(p15) ? p15.luxBear : false, not na(p16) ? p16.luxBear : false,
+    not na(p17) ? p17.luxBear : false, not na(p18) ? p18.luxBear : false, not na(p19) ? p19.luxBear : false, not na(p20) ? p20.luxBear : false,
+    not na(p21) ? p21.luxBear : false, not na(p22) ? p22.luxBear : false, not na(p23) ? p23.luxBear : false, not na(p24) ? p24.luxBear : false,
+    not na(p25) ? p25.luxBear : false, not na(p26) ? p26.luxBear : false, not na(p27) ? p27.luxBear : false, not na(p28) ? p28.luxBear : false,
+    not na(p29) ? p29.luxBear : false, not na(p30) ? p30.luxBear : false, not na(p31) ? p31.luxBear : false, not na(p32) ? p32.luxBear : false,
+    not na(p33) ? p33.luxBear : false, not na(p34) ? p34.luxBear : false, not na(p35) ? p35.luxBear : false, not na(p36) ? p36.luxBear : false,
+    not na(p37) ? p37.luxBear : false, not na(p38) ? p38.luxBear : false, not na(p39) ? p39.luxBear : false, not na(p40) ? p40.luxBear : false
+)
+array<float> eventPercents = array.from(
+    not na(p01) ? p01.bbPercent : na, not na(p02) ? p02.bbPercent : na, not na(p03) ? p03.bbPercent : na, not na(p04) ? p04.bbPercent : na,
+    not na(p05) ? p05.bbPercent : na, not na(p06) ? p06.bbPercent : na, not na(p07) ? p07.bbPercent : na, not na(p08) ? p08.bbPercent : na,
+    not na(p09) ? p09.bbPercent : na, not na(p10) ? p10.bbPercent : na, not na(p11) ? p11.bbPercent : na, not na(p12) ? p12.bbPercent : na,
+    not na(p13) ? p13.bbPercent : na, not na(p14) ? p14.bbPercent : na, not na(p15) ? p15.bbPercent : na, not na(p16) ? p16.bbPercent : na,
+    not na(p17) ? p17.bbPercent : na, not na(p18) ? p18.bbPercent : na, not na(p19) ? p19.bbPercent : na, not na(p20) ? p20.bbPercent : na,
+    not na(p21) ? p21.bbPercent : na, not na(p22) ? p22.bbPercent : na, not na(p23) ? p23.bbPercent : na, not na(p24) ? p24.bbPercent : na,
+    not na(p25) ? p25.bbPercent : na, not na(p26) ? p26.bbPercent : na, not na(p27) ? p27.bbPercent : na, not na(p28) ? p28.bbPercent : na,
+    not na(p29) ? p29.bbPercent : na, not na(p30) ? p30.bbPercent : na, not na(p31) ? p31.bbPercent : na, not na(p32) ? p32.bbPercent : na,
+    not na(p33) ? p33.bbPercent : na, not na(p34) ? p34.bbPercent : na, not na(p35) ? p35.bbPercent : na, not na(p36) ? p36.bbPercent : na,
+    not na(p37) ? p37.bbPercent : na, not na(p38) ? p38.bbPercent : na, not na(p39) ? p39.bbPercent : na, not na(p40) ? p40.bbPercent : na
+)
+array<int> eventTimes = array.from(
+    not na(p01) ? p01.eventTime : na, not na(p02) ? p02.eventTime : na, not na(p03) ? p03.eventTime : na, not na(p04) ? p04.eventTime : na,
+    not na(p05) ? p05.eventTime : na, not na(p06) ? p06.eventTime : na, not na(p07) ? p07.eventTime : na, not na(p08) ? p08.eventTime : na,
+    not na(p09) ? p09.eventTime : na, not na(p10) ? p10.eventTime : na, not na(p11) ? p11.eventTime : na, not na(p12) ? p12.eventTime : na,
+    not na(p13) ? p13.eventTime : na, not na(p14) ? p14.eventTime : na, not na(p15) ? p15.eventTime : na, not na(p16) ? p16.eventTime : na,
+    not na(p17) ? p17.eventTime : na, not na(p18) ? p18.eventTime : na, not na(p19) ? p19.eventTime : na, not na(p20) ? p20.eventTime : na,
+    not na(p21) ? p21.eventTime : na, not na(p22) ? p22.eventTime : na, not na(p23) ? p23.eventTime : na, not na(p24) ? p24.eventTime : na,
+    not na(p25) ? p25.eventTime : na, not na(p26) ? p26.eventTime : na, not na(p27) ? p27.eventTime : na, not na(p28) ? p28.eventTime : na,
+    not na(p29) ? p29.eventTime : na, not na(p30) ? p30.eventTime : na, not na(p31) ? p31.eventTime : na, not na(p32) ? p32.eventTime : na,
+    not na(p33) ? p33.eventTime : na, not na(p34) ? p34.eventTime : na, not na(p35) ? p35.eventTime : na, not na(p36) ? p36.eventTime : na,
+    not na(p37) ? p37.eventTime : na, not na(p38) ? p38.eventTime : na, not na(p39) ? p39.eventTime : na, not na(p40) ? p40.eventTime : na
+)
+
+// Persistent dashboard state: latest event per stock, retained until next event / next day.
+var array<int> lastDirections = array.new_int(40, 0)
+var array<int> lastSources = array.new_int(40, 0) // 1=BB, 2=Lux, 3=both, 4=conflict
+var array<float> lastPercents = array.new_float(40, na)
+var array<int> lastTimes = array.new_int(40, na)
+
+bool chartNewDay = ta.change(time("D")) != 0
+
+if barstate.isconfirmed
+    if chartNewDay
+        array.fill(lastDirections, 0)
+        array.fill(lastSources, 0)
+        array.fill(lastPercents, na)
+        array.fill(lastTimes, na)
+
+    for i = 0 to 39
+        bool bbBull = array.get(bbBullEvents, i)
+        bool bbBear = array.get(bbBearEvents, i)
+        bool luxBull = array.get(luxBullEvents, i)
+        bool luxBear = array.get(luxBearEvents, i)
+        bool anyBull = bbBull or luxBull
+        bool anyBear = bbBear or luxBear
+        bool freshEvent = anyBull or anyBear
+
+        if freshEvent
+            int eventDirection = anyBull and not anyBear ? 1 : anyBear and not anyBull ? -1 : 0
+            int eventSource = (bbBull or bbBear) and (luxBull or luxBear) ? 3 : (bbBull or bbBear) ? 1 : 2
+            if anyBull and anyBear
+                eventSource := 4
+
+            float obPct = (bbBull or bbBear) ? array.get(eventPercents, i) : na
+            int eventTime = array.get(eventTimes, i)
+            array.set(lastDirections, i, eventDirection)
+            array.set(lastSources, i, eventSource)
+            array.set(lastPercents, i, obPct)
+            array.set(lastTimes, i, eventTime)
+
+            if showAlerts and not na(eventTime)
+                string ticker = str.replace_all(array.get(scanSymbols, i), "NSE:", "")
+                string directionText = eventDirection == 1 ? "BULLISH OB" : eventDirection == -1 ? "BEARISH OB" : "CONFLICTING OBs"
+                string sourceText = eventSource == 3 ? "BIGBELUGA + LUXALGO" : eventSource == 1 ? "BIGBELUGA" : eventSource == 2 ? "LUXALGO" : "BOTH / CONFLICT"
+                string pctText = na(obPct) ? "N/A" : str.tostring(obPct, "#") + "%"
+                string stamp = str.format_time(eventTime, "yyyy-MM-dd HH:mm", "Asia/Kolkata")
+                alert("SMC 40 STOCK SCANNER | " + ticker + " | " + directionText + " | " + sourceText + " | BB OB VOL SHARE " + pctText + " | " + stamp + " IST | " + scanTf + "m", alert.freq_all)
+
+//=============================================================================
+// CURRENT-CHART ORDER BLOCK VISUALS
+// A direct call runs the same engine in the chart symbol's own context. The
+// 40 remote scan requests remain unchanged and continue to feed the table.
+//=============================================================================
+ScanPacket chartPacket = f_scanPacket()
+
+var box bbBullChartBox = na
+var box bbBearChartBox = na
+var box luxBullChartBox = na
+var box luxBearChartBox = na
+var line bbBullMidLine = na
+var line bbBearMidLine = na
+var line luxBullMidLine = na
+var line luxBearMidLine = na
+var int drawnBBBullOrigin = na
+var int drawnBBBearOrigin = na
+var int drawnLuxBullOrigin = na
+var int drawnLuxBearOrigin = na
+
+if barstate.islast
+    bool haveBBBull = showChartOBs and showBBChartOBs and not na(chartPacket.bbBullOrigin) and not chartPacket.bbBullBreaker
+    bool haveBBBear = showChartOBs and showBBChartOBs and not na(chartPacket.bbBearOrigin) and not chartPacket.bbBearBreaker
+    bool haveLuxBull = showChartOBs and showLuxChartOBs and not na(chartPacket.luxBullOrigin)
+    bool haveLuxBear = showChartOBs and showLuxChartOBs and not na(chartPacket.luxBearOrigin)
+
+    if haveBBBull
+        if na(bbBullChartBox) or drawnBBBullOrigin != chartPacket.bbBullOrigin
+            if not na(bbBullChartBox)
+                box.delete(bbBullChartBox)
+            if not na(bbBullMidLine)
+                line.delete(bbBullMidLine)
+                bbBullMidLine := na
+            bbBullChartBox := box.new(left=chartPacket.bbBullOrigin, top=chartPacket.bbBullTop, right=time, bottom=chartPacket.bbBullBottom, xloc=xloc.bar_time, extend=extend.right, bgcolor=chartBullColor, border_color=color.new(#089981, 15), text="BIGBELUGA BULL OB", text_color=color.new(color.white, 10), text_size=size.tiny, text_halign=text.align_left)
+            drawnBBBullOrigin := chartPacket.bbBullOrigin
+        else
+            box.set_top(bbBullChartBox, chartPacket.bbBullTop)
+            box.set_bottom(bbBullChartBox, chartPacket.bbBullBottom)
+        if showChartMidlines
+            if na(bbBullMidLine) or drawnBBBullOrigin == chartPacket.bbBullOrigin
+                if na(bbBullMidLine)
+                    bbBullMidLine := line.new(x1=chartPacket.bbBullOrigin, y1=math.avg(chartPacket.bbBullTop, chartPacket.bbBullBottom), x2=time, y2=math.avg(chartPacket.bbBullTop, chartPacket.bbBullBottom), xloc=xloc.bar_time, extend=extend.right, color=color.new(#089981, 15), style=line.style_dashed)
+                else
+                    line.set_y1(bbBullMidLine, math.avg(chartPacket.bbBullTop, chartPacket.bbBullBottom))
+                    line.set_y2(bbBullMidLine, math.avg(chartPacket.bbBullTop, chartPacket.bbBullBottom))
+        else if not na(bbBullMidLine)
+            line.delete(bbBullMidLine)
+            bbBullMidLine := na
+    else
+        if not na(bbBullChartBox)
+            box.delete(bbBullChartBox)
+            bbBullChartBox := na
+        if not na(bbBullMidLine)
+            line.delete(bbBullMidLine)
+            bbBullMidLine := na
+        drawnBBBullOrigin := na
+
+    if haveBBBear
+        if na(bbBearChartBox) or drawnBBBearOrigin != chartPacket.bbBearOrigin
+            if not na(bbBearChartBox)
+                box.delete(bbBearChartBox)
+            if not na(bbBearMidLine)
+                line.delete(bbBearMidLine)
+                bbBearMidLine := na
+            bbBearChartBox := box.new(left=chartPacket.bbBearOrigin, top=chartPacket.bbBearTop, right=time, bottom=chartPacket.bbBearBottom, xloc=xloc.bar_time, extend=extend.right, bgcolor=chartBearColor, border_color=color.new(#f23645, 15), text="BIGBELUGA BEAR OB", text_color=color.new(color.white, 10), text_size=size.tiny, text_halign=text.align_left)
+            drawnBBBearOrigin := chartPacket.bbBearOrigin
+        else
+            box.set_top(bbBearChartBox, chartPacket.bbBearTop)
+            box.set_bottom(bbBearChartBox, chartPacket.bbBearBottom)
+        if showChartMidlines
+            if na(bbBearMidLine)
+                bbBearMidLine := line.new(x1=chartPacket.bbBearOrigin, y1=math.avg(chartPacket.bbBearTop, chartPacket.bbBearBottom), x2=time, y2=math.avg(chartPacket.bbBearTop, chartPacket.bbBearBottom), xloc=xloc.bar_time, extend=extend.right, color=color.new(#f23645, 15), style=line.style_dashed)
+            else
+                line.set_y1(bbBearMidLine, math.avg(chartPacket.bbBearTop, chartPacket.bbBearBottom))
+                line.set_y2(bbBearMidLine, math.avg(chartPacket.bbBearTop, chartPacket.bbBearBottom))
+        else if not na(bbBearMidLine)
+            line.delete(bbBearMidLine)
+            bbBearMidLine := na
+    else
+        if not na(bbBearChartBox)
+            box.delete(bbBearChartBox)
+            bbBearChartBox := na
+        if not na(bbBearMidLine)
+            line.delete(bbBearMidLine)
+            bbBearMidLine := na
+        drawnBBBearOrigin := na
+
+    if haveLuxBull
+        if na(luxBullChartBox) or drawnLuxBullOrigin != chartPacket.luxBullOrigin
+            if not na(luxBullChartBox)
+                box.delete(luxBullChartBox)
+            if not na(luxBullMidLine)
+                line.delete(luxBullMidLine)
+                luxBullMidLine := na
+            luxBullChartBox := box.new(left=chartPacket.luxBullOrigin, top=chartPacket.luxBullTop, right=time, bottom=chartPacket.luxBullBottom, xloc=xloc.bar_time, extend=extend.right, bgcolor=chartLuxBullColor, border_color=color.new(#26a69a, 15), text="LUXALGO BULL OB", text_color=color.new(color.white, 10), text_size=size.tiny, text_halign=text.align_left)
+            drawnLuxBullOrigin := chartPacket.luxBullOrigin
+        else
+            box.set_top(luxBullChartBox, chartPacket.luxBullTop)
+            box.set_bottom(luxBullChartBox, chartPacket.luxBullBottom)
+        if showChartMidlines
+            if na(luxBullMidLine)
+                luxBullMidLine := line.new(x1=chartPacket.luxBullOrigin, y1=math.avg(chartPacket.luxBullTop, chartPacket.luxBullBottom), x2=time, y2=math.avg(chartPacket.luxBullTop, chartPacket.luxBullBottom), xloc=xloc.bar_time, extend=extend.right, color=color.new(#26a69a, 15), style=line.style_dotted)
+            else
+                line.set_y1(luxBullMidLine, math.avg(chartPacket.luxBullTop, chartPacket.luxBullBottom))
+                line.set_y2(luxBullMidLine, math.avg(chartPacket.luxBullTop, chartPacket.luxBullBottom))
+        else if not na(luxBullMidLine)
+            line.delete(luxBullMidLine)
+            luxBullMidLine := na
+    else
+        if not na(luxBullChartBox)
+            box.delete(luxBullChartBox)
+            luxBullChartBox := na
+        if not na(luxBullMidLine)
+            line.delete(luxBullMidLine)
+            luxBullMidLine := na
+        drawnLuxBullOrigin := na
+
+    if haveLuxBear
+        if na(luxBearChartBox) or drawnLuxBearOrigin != chartPacket.luxBearOrigin
+            if not na(luxBearChartBox)
+                box.delete(luxBearChartBox)
+            if not na(luxBearMidLine)
+                line.delete(luxBearMidLine)
+                luxBearMidLine := na
+            luxBearChartBox := box.new(left=chartPacket.luxBearOrigin, top=chartPacket.luxBearTop, right=time, bottom=chartPacket.luxBearBottom, xloc=xloc.bar_time, extend=extend.right, bgcolor=chartLuxBearColor, border_color=color.new(#ef5350, 15), text="LUXALGO BEAR OB", text_color=color.new(color.white, 10), text_size=size.tiny, text_halign=text.align_left)
+            drawnLuxBearOrigin := chartPacket.luxBearOrigin
+        else
+            box.set_top(luxBearChartBox, chartPacket.luxBearTop)
+            box.set_bottom(luxBearChartBox, chartPacket.luxBearBottom)
+        if showChartMidlines
+            if na(luxBearMidLine)
+                luxBearMidLine := line.new(x1=chartPacket.luxBearOrigin, y1=math.avg(chartPacket.luxBearTop, chartPacket.luxBearBottom), x2=time, y2=math.avg(chartPacket.luxBearTop, chartPacket.luxBearBottom), xloc=xloc.bar_time, extend=extend.right, color=color.new(#ef5350, 15), style=line.style_dotted)
+            else
+                line.set_y1(luxBearMidLine, math.avg(chartPacket.luxBearTop, chartPacket.luxBearBottom))
+                line.set_y2(luxBearMidLine, math.avg(chartPacket.luxBearTop, chartPacket.luxBearBottom))
+        else if not na(luxBearMidLine)
+            line.delete(luxBearMidLine)
+            luxBearMidLine := na
+    else
+        if not na(luxBearChartBox)
+            box.delete(luxBearChartBox)
+            luxBearChartBox := na
+        if not na(luxBearMidLine)
+            line.delete(luxBearMidLine)
+            luxBearMidLine := na
+        drawnLuxBearOrigin := na
+
+//=============================================================================
+// RIGHT-SIDE 40-STOCK TABLE
+//=============================================================================
+panelTextSize = tableSizeInput == "Tiny" ? size.tiny : tableSizeInput == "Small" ? size.small : size.normal
+var table scannerTable = table.new(position.top_right, 4, 41, bgcolor=color.new(color.black, 8), frame_color=color.new(color.white, 55), frame_width=1, border_color=color.new(color.gray, 70), border_width=1)
+
+if barstate.islast
+    if showPanel
+        table.cell(scannerTable, 0, 0, "STOCK", text_color=color.white, bgcolor=color.new(color.blue, 25), text_size=panelTextSize)
+        table.cell(scannerTable, 1, 0, "OB VOL %", text_color=color.white, bgcolor=color.new(color.blue, 25), text_size=panelTextSize)
+        table.cell(scannerTable, 2, 0, "TIME (IST)", text_color=color.white, bgcolor=color.new(color.blue, 25), text_size=panelTextSize)
+        table.cell(scannerTable, 3, 0, "ORDER BLOCK", text_color=color.white, bgcolor=color.new(color.blue, 25), text_size=panelTextSize)
+
+        for i = 0 to 39
+            int row = i + 1
+            string ticker = str.replace_all(array.get(scanSymbols, i), "NSE:", "")
+            int direction = array.get(lastDirections, i)
+            int source = array.get(lastSources, i)
+            float percent = array.get(lastPercents, i)
+            int eventTime = array.get(lastTimes, i)
+
+            string percentText = na(percent) ? "—" : str.tostring(percent, "#") + "%"
+            string timeText = na(eventTime) ? "—" : str.format_time(eventTime, "HH:mm", "Asia/Kolkata")
+            string obText = source == 0 ? "—" : source == 3 and direction == 1 ? "BB + LUX BULL" : source == 3 and direction == -1 ? "BB + LUX BEAR" : source == 1 and direction == 1 ? "BB BULL" : source == 1 and direction == -1 ? "BB BEAR" : source == 2 and direction == 1 ? "LUX BULL" : source == 2 and direction == -1 ? "LUX BEAR" : source == 4 ? "CONFLICT" : "—"
+            color eventColor = direction == 1 ? color.lime : direction == -1 ? color.red : color.silver
+            color pctColor = na(percent) ? color.silver : direction == 1 ? color.lime : direction == -1 ? color.red : color.silver
+
+            table.cell(scannerTable, 0, row, ticker, text_color=color.white, bgcolor=color.new(color.black, 5), text_size=panelTextSize)
+            table.cell(scannerTable, 1, row, percentText, text_color=pctColor, bgcolor=color.new(color.black, 5), text_size=panelTextSize)
+            table.cell(scannerTable, 2, row, timeText, text_color=color.silver, bgcolor=color.new(color.black, 5), text_size=panelTextSize)
+            table.cell(scannerTable, 3, row, obText, text_color=eventColor, bgcolor=color.new(color.black, 5), text_size=panelTextSize)
+    else
+        table.clear(scannerTable, 0, 0, 3, 40)
+
+// Hidden output avoids adding a visible oscillator/scale value. Current-chart
+// order-block zones are drawn with boxes and midpoint lines above.
+plot(na, title="Scanner placeholder", display=display.none)
