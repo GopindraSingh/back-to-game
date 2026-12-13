@@ -1,0 +1,603 @@
+
+// @version=5
+indicator("POA NSE 40 - Fresh Institutional Setups", shorttitle="POA NSE 40", overlay=true, dynamic_requests=true, max_boxes_count=10, max_lines_count=10, max_labels_count=100)
+
+//=====================================================================
+// 1. INPUTS
+//=====================================================================
+
+string G_BASE = "1. Breakout / Institutional Base"
+string G_FRESH = "2. Setup Freshness"
+string G_PULLBACK = "3. POA Pullback"
+string G_VISUAL = "4. Chart Visuals"
+string G_DASH = "5. Watchlist Dashboard"
+string G_ALERT = "6. Alerts"
+
+// Breakout parameters
+int volumeSmaLength = input.int(20, "Volume SMA Length", minval=2, group=G_BASE)
+int baseBars = input.int(5, "Consolidation Base Bars", minval=3, maxval=20, group=G_BASE)
+float breakoutVolumeMultiplier = input.float(1.5, "Breakout Volume Multiplier", minval=1.0, step=0.1, group=G_BASE)
+int atrLength = input.int(14, "ATR Length", minval=2, group=G_BASE)
+float breakoutBodyATR = input.float(0.70, "Minimum Breakout Body (ATR)", minval=0.1, step=0.05, group=G_BASE)
+float baseMaxATR = input.float(1.5, "Maximum Base Width (ATR)", minval=0.2, step=0.1, group=G_BASE)
+
+// Recency parameters
+int maxSignalAge = input.int(15, "Max Signal Age (Bars)", minval=1, maxval=60, group=G_FRESH)
+int poaSearchLookback = input.int(45, "POA Search Lookback (Bars)", minval=10, maxval=60, group=G_FRESH)
+int freshEntryBars = input.int(3, "Fresh Entry Window (Bars)", minval=1, maxval=3, group=G_FRESH)
+
+// Pullback parameters
+float poaTolerancePct = input.float(0.75, "POA Distance Tolerance (%)", minval=0.5, maxval=1.0, step=0.05, group=G_PULLBACK)
+int fallingRowsBars = input.int(3, "Falling Rows Bars", minval=2, maxval=3, group=G_PULLBACK)
+float quietVolumeMultiplier = input.float(0.85, "Low Volume Threshold (x SMA)", minval=0.1, maxval=1.5, step=0.05, group=G_PULLBACK)
+float invalidationBufferPct = input.float(0.75, "POA Invalidation Buffer (%)", minval=0.1, maxval=2.0, step=0.05, group=G_PULLBACK)
+
+// Visual parameters
+bool showPOABox = input.bool(true, "Show Active POA Box", group=G_VISUAL)
+bool showPOALine = input.bool(true, "Show Active POA Line", group=G_VISUAL)
+bool showEntryLabels = input.bool(true, "Show LONG / SHORT Labels", group=G_VISUAL)
+
+color bullishBoxColor = input.color(color.new(color.green, 87), "Bullish POA Box", group=G_VISUAL)
+color bearishBoxColor = input.color(color.new(color.red, 87), "Bearish POA Box", group=G_VISUAL)
+color bullishLineColor = input.color(color.lime, "Bullish POA Line", group=G_VISUAL)
+color bearishLineColor = input.color(color.red, "Bearish POA Line", group=G_VISUAL)
+
+// Dashboard and alerts
+bool showDashboard = input.bool(true, "Show Watchlist Dashboard", group=G_DASH)
+bool enableWatchlistAlerts = input.bool(true, "Enable Watchlist Alerts", group=G_ALERT)
+
+// The stricter of these two windows always wins.
+int activeAgeLimit = math.min(maxSignalAge, poaSearchLookback)
+
+//=====================================================================
+// 2. DAILY WATCHLIST SCANNER ENGINE
+//
+// Returned tuple:
+//
+// [daily close, packed status/event/age, status timestamp]
+//
+// Status codes:
+// 0 = No active setup
+// 1 = SHORT NOW
+// 2 = AT POA
+// 3 = LONG NOW
+//
+// Event codes:
+// 0 = None
+// 1 = Bullish POA touch
+// 2 = Bearish POA touch
+// 3 = LONG trigger
+// 4 = SHORT trigger
+//
+// Packing:
+// packed = status * 10000 + age * 10 + event
+//
+// Exactly THREE tuple elements per ticker.
+//=====================================================================
+
+f_scanDaily() =>
+
+    float atrValue = ta.atr(atrLength)
+    float volumeSMA = ta.sma(volume, volumeSmaLength)
+
+    float previousATR = atrValue[1]
+    float previousVolumeSMA = volumeSMA[1]
+
+    float baseHigh = ta.highest(high[1], baseBars)
+    float baseLow = ta.lowest(low[1], baseBars)
+
+    bool validBase = not na(baseHigh) and not na(baseLow) and not na(previousATR) and not na(previousVolumeSMA)
+
+    bool tightBase = validBase and (baseHigh - baseLow) <= previousATR * baseMaxATR
+
+    bool bullishBreakout = tightBase and close > baseHigh and close > open and (close - open) >= previousATR * breakoutBodyATR and volume > previousVolumeSMA * breakoutVolumeMultiplier
+
+    bool bearishBreakout = tightBase and close < baseLow and close < open and (open - close) >= previousATR * breakoutBodyATR and volume > previousVolumeSMA * breakoutVolumeMultiplier
+
+    // Do not update persistent setup state using an unfinished daily candle.
+    bool dailyBarClosed = not na(time_close) and time_close <= timenow
+
+    // Persistent state for each requested NSE stock.
+    var float poaLevel = na
+    var int direction = 0
+    var int breakoutBar = na
+
+    var int lastTestBar = na
+    var int lastTestTime = na
+
+    var int lastEntryBar = na
+    var int lastEntryTime = na
+    var int lastEntryDirection = 0
+
+    int eventCode = 0
+
+    int barsFromBreakout = na(breakoutBar) ? 100000 : bar_index - breakoutBar
+
+    bool setupValid = direction != 0 and barsFromBreakout >= 0 and barsFromBreakout <= activeAgeLimit
+
+    float tolerance = not na(poaLevel) ? math.max(math.abs(poaLevel) * poaTolerancePct / 100.0, syminfo.mintick) : na
+
+    // Price enters the bullish support region.
+    bool touchLong = setupValid and direction == 1 and low <= poaLevel + tolerance and high >= poaLevel - tolerance and close >= poaLevel - tolerance
+
+    // Price enters the bearish resistance region.
+    bool touchShort = setupValid and direction == -1 and high >= poaLevel - tolerance and low <= poaLevel + tolerance and close <= poaLevel + tolerance
+
+    // Falling volume / quiet volume.
+    bool fallingRows = fallingRowsBars == 2 ? volume < volume[1] and volume[1] < volume[2] : volume < volume[1] and volume[1] < volume[2] and volume[2] < volume[3]
+
+    bool quietVolume = not na(volumeSMA) and volume < volumeSMA * quietVolumeMultiplier
+
+    bool lowVolumePullback = fallingRows or quietVolume
+
+    bool lowVolumeTouchLong = touchLong and lowVolumePullback
+    bool lowVolumeTouchShort = touchShort and lowVolumePullback
+
+    bool newLongTouch = lowVolumeTouchLong and (na(lowVolumeTouchLong[1]) or not lowVolumeTouchLong[1])
+    bool newShortTouch = lowVolumeTouchShort and (na(lowVolumeTouchShort[1]) or not lowVolumeTouchShort[1])
+
+    // Invalidation.
+    bool holdLong = setupValid and close >= poaLevel - tolerance
+    bool holdShort = setupValid and close <= poaLevel + tolerance
+
+    // Previous test must be no more than the configured number of bars old.
+    int testAge = na(lastTestBar) ? 100000 : bar_index - lastTestBar
+
+    bool recentTest = testAge >= 0 and testAge <= freshEntryBars
+
+    // Rejection / confirmation candles.
+    bool bullishRejection = close > open and close > close[1] and close > poaLevel and volume > volume[1]
+
+    bool bearishRejection = close < open and close < close[1] and close < poaLevel and volume > volume[1]
+
+    bool longTrigger = setupValid and direction == 1 and holdLong and (recentTest or lowVolumeTouchLong) and bullishRejection
+
+    bool shortTrigger = setupValid and direction == -1 and holdShort and (recentTest or lowVolumeTouchShort) and bearishRejection
+
+    //=============================================================
+    // UPDATE STATE ON CONFIRMED DAILY BARS
+    //=============================================================
+
+    if dailyBarClosed
+
+        // A fresh institutional breakout always replaces the old POA.
+        if bullishBreakout or bearishBreakout
+
+            poaLevel := bullishBreakout ? baseHigh : baseLow
+
+            direction := bullishBreakout ? 1 : -1
+
+            breakoutBar := bar_index
+
+            lastTestBar := na
+            lastTestTime := na
+
+            lastEntryBar := na
+            lastEntryTime := na
+            lastEntryDirection := 0
+
+        else if direction != 0
+
+            bool expired = not setupValid
+
+            float invalidationTolerance = not na(poaLevel) ? math.abs(poaLevel) * invalidationBufferPct / 100.0 : 0.0
+
+            bool invalidated = direction == 1 ? close < poaLevel - invalidationTolerance : close > poaLevel + invalidationTolerance
+
+            if expired or invalidated
+
+                direction := 0
+
+                poaLevel := na
+                breakoutBar := na
+
+                lastTestBar := na
+                lastTestTime := na
+
+                lastEntryBar := na
+                lastEntryTime := na
+                lastEntryDirection := 0
+
+            else
+
+                // LONG trigger.
+                if longTrigger
+
+                    lastEntryBar := bar_index
+                    lastEntryTime := time_close
+                    lastEntryDirection := 1
+
+                    lastTestBar := na
+
+                    eventCode := 3
+
+                // SHORT trigger.
+                else if shortTrigger
+
+                    lastEntryBar := bar_index
+                    lastEntryTime := time_close
+                    lastEntryDirection := -1
+
+                    lastTestBar := na
+
+                    eventCode := 4
+
+                // Low-volume bullish POA retest.
+                else if lowVolumeTouchLong and holdLong
+
+                    lastTestBar := bar_index
+                    lastTestTime := time_close
+
+                    if newLongTouch
+                        eventCode := 1
+
+                // Low-volume bearish POA retest.
+                else if lowVolumeTouchShort and holdShort
+
+                    lastTestBar := bar_index
+                    lastTestTime := time_close
+
+                    if newShortTouch
+                        eventCode := 2
+
+    //=============================================================
+    // CURRENT SETUP STATUS
+    //=============================================================
+
+    int currentSetupAge = na(breakoutBar) ? 100000 : bar_index - breakoutBar
+
+    bool currentSetupValid = direction != 0 and currentSetupAge >= 0 and currentSetupAge <= activeAgeLimit
+
+    float currentTolerance = not na(poaLevel) ? math.max(math.abs(poaLevel) * poaTolerancePct / 100.0, syminfo.mintick) : na
+
+    bool currentAtPOA = currentSetupValid and lowVolumePullback and math.abs(close - poaLevel) <= currentTolerance
+
+    int entryAge = na(lastEntryBar) ? 100000 : bar_index - lastEntryBar
+
+    bool longNow = currentSetupValid and lastEntryDirection == 1 and entryAge >= 0 and entryAge <= freshEntryBars
+
+    bool shortNow = currentSetupValid and lastEntryDirection == -1 and entryAge >= 0 and entryAge <= freshEntryBars
+
+    int statusCode = 0
+    int statusAge = 999
+    int statusTime = na
+
+    if longNow
+
+        statusCode := 3
+        statusAge := entryAge
+        statusTime := lastEntryTime
+
+    else if currentAtPOA
+
+        statusCode := 2
+        statusAge := 0
+        statusTime := not na(lastTestBar) and bar_index - lastTestBar <= freshEntryBars ? lastTestTime : time
+
+    else if shortNow
+
+        statusCode := 1
+        statusAge := entryAge
+        statusTime := lastEntryTime
+
+    int packedState = statusCode * 10000 + statusAge * 10 + eventCode
+
+    [close, packedState, statusTime]
+
+//=====================================================================
+// 3. CHART SYMBOL DAILY ENGINE
+//
+// Chart visuals are intentionally restricted to the 1D chart.
+// Dashboard continues scanning daily data on other chart timeframes.
+//=====================================================================
+
+bool isDailyChart = timeframe.isdaily and timeframe.multiplier == 1
+
+float chartATR = ta.atr(atrLength)
+float chartVolumeSMA = ta.sma(volume, volumeSmaLength)
+
+float chartPreviousATR = chartATR[1]
+float chartPreviousVolumeSMA = chartVolumeSMA[1]
+
+float chartBaseHigh = ta.highest(high[1], baseBars)
+float chartBaseLow = ta.lowest(low[1], baseBars)
+
+bool chartValidBase = not na(chartBaseHigh) and not na(chartBaseLow) and not na(chartPreviousATR) and not na(chartPreviousVolumeSMA)
+
+bool chartTightBase = chartValidBase and (chartBaseHigh - chartBaseLow) <= chartPreviousATR * baseMaxATR
+
+bool chartBullBreakout = chartTightBase and close > chartBaseHigh and close > open and (close - open) >= chartPreviousATR * breakoutBodyATR and volume > chartPreviousVolumeSMA * breakoutVolumeMultiplier
+
+bool chartBearBreakout = chartTightBase and close < chartBaseLow and close < open and (open - close) >= chartPreviousATR * breakoutBodyATR and volume > chartPreviousVolumeSMA * breakoutVolumeMultiplier
+
+bool chartFallingRows = fallingRowsBars == 2 ? volume < volume[1] and volume[1] < volume[2] : volume < volume[1] and volume[1] < volume[2] and volume[2] < volume[3]
+
+bool chartQuietVolume = not na(chartVolumeSMA) and volume < chartVolumeSMA * quietVolumeMultiplier
+
+bool chartLowVolume = chartFallingRows or chartQuietVolume
+
+var float chartPOALevel = na
+var float chartBaseTop = na
+var float chartBaseBottom = na
+
+var int chartDirection = 0
+var int chartBreakoutBar = na
+var int chartLastTestBar = na
+
+var box activePOABox = na
+var line activePOALine = na
+
+int chartAge = na(chartBreakoutBar) ? 100000 : bar_index - chartBreakoutBar
+
+bool chartSetupValid = chartDirection != 0 and chartAge >= 0 and chartAge <= activeAgeLimit
+
+float chartTolerance = not na(chartPOALevel) ? math.max(math.abs(chartPOALevel) * poaTolerancePct / 100.0, syminfo.mintick) : na
+
+bool chartTouchLong = chartSetupValid and chartDirection == 1 and low <= chartPOALevel + chartTolerance and high >= chartPOALevel - chartTolerance and close >= chartPOALevel - chartTolerance
+
+bool chartTouchShort = chartSetupValid and chartDirection == -1 and high >= chartPOALevel - chartTolerance and low <= chartPOALevel + chartTolerance and close <= chartPOALevel + chartTolerance
+
+bool chartLowVolumeTouch = (chartTouchLong or chartTouchShort) and chartLowVolume
+
+bool chartAtPOA = isDailyChart and chartSetupValid and chartLowVolume and math.abs(close - chartPOALevel) <= chartTolerance
+
+bool chartLongSignal = false
+bool chartShortSignal = false
+
+//=============================================================
+// CHART STATE MANAGEMENT
+//=============================================================
+
+if isDailyChart and barstate.isconfirmed
+
+    // Latest breakout replaces every old POA drawing.
+    if chartBullBreakout or chartBearBreakout
+
+        if not na(activePOABox)
+            box.delete(activePOABox)
+            activePOABox := na
+
+        if not na(activePOALine)
+            line.delete(activePOALine)
+            activePOALine := na
+
+        chartDirection := chartBullBreakout ? 1 : -1
+
+        chartPOALevel := chartBullBreakout ? chartBaseHigh : chartBaseLow
+
+        chartBaseTop := chartBaseHigh
+        chartBaseBottom := chartBaseLow
+
+        chartBreakoutBar := bar_index
+        chartLastTestBar := na
+
+        if showPOABox
+
+            color zoneColor = chartBullBreakout ? bullishBoxColor : bearishBoxColor
+
+            activePOABox := box.new(left=bar_index, top=chartBaseTop, right=bar_index + 1, bottom=chartBaseBottom, xloc=xloc.bar_index, extend=extend.right, bgcolor=zoneColor, border_color=color.new(chartBullBreakout ? bullishLineColor : bearishLineColor, 20))
+
+        if showPOALine
+
+            color levelColor = chartBullBreakout ? bullishLineColor : bearishLineColor
+
+            activePOALine := line.new(x1=bar_index, y1=chartPOALevel, x2=bar_index + 1, y2=chartPOALevel, xloc=xloc.bar_index, extend=extend.right, color=levelColor, width=2)
+
+    else if chartDirection != 0
+
+        bool expired = not chartSetupValid
+
+        float chartInvalidation = math.abs(chartPOALevel) * invalidationBufferPct / 100.0
+
+        bool invalidated = chartDirection == 1 ? close < chartPOALevel - chartInvalidation : close > chartPOALevel + chartInvalidation
+
+        if expired or invalidated
+
+            chartDirection := 0
+            chartPOALevel := na
+
+            chartBreakoutBar := na
+            chartLastTestBar := na
+
+            if not na(activePOABox)
+                box.delete(activePOABox)
+                activePOABox := na
+
+            if not na(activePOALine)
+                line.delete(activePOALine)
+                activePOALine := na
+
+        else
+
+            int chartTestAge = na(chartLastTestBar) ? 100000 : bar_index - chartLastTestBar
+
+            bool chartRecentTest = chartTestAge >= 0 and chartTestAge <= freshEntryBars
+
+            bool chartBullishReject = close > open and close > close[1] and close > chartPOALevel and volume > volume[1]
+
+            bool chartBearishReject = close < open and close < close[1] and close < chartPOALevel and volume > volume[1]
+
+            bool chartLongTrigger = chartDirection == 1 and (chartRecentTest or (chartTouchLong and chartLowVolume)) and chartBullishReject
+
+            bool chartShortTrigger = chartDirection == -1 and (chartRecentTest or (chartTouchShort and chartLowVolume)) and chartBearishReject
+
+            if chartLongTrigger
+
+                chartLongSignal := true
+                chartLastTestBar := na
+
+                if showEntryLabels
+                    label.new(bar_index, low, "LONG NOW", style=label.style_label_up, color=color.rgb(0, 230, 70), textcolor=color.white, size=size.small)
+
+            else if chartShortTrigger
+
+                chartShortSignal := true
+                chartLastTestBar := na
+
+                if showEntryLabels
+                    label.new(bar_index, high, "SHORT NOW", style=label.style_label_down, color=color.rgb(240, 30, 30), textcolor=color.white, size=size.small)
+
+            else if chartLowVolumeTouch
+
+                chartLastTestBar := bar_index
+
+//=====================================================================
+// 4. CHART-SYMBOL ALERT CONDITIONS
+//=====================================================================
+
+alertcondition(chartAtPOA, title="Chart Stock - AT POA", message="Price is testing the active POA level on {{ticker}}.")
+
+alertcondition(chartLongSignal, title="Chart Stock - LONG TRIGGER", message="Fresh LONG trigger on {{ticker}} at {{close}}.")
+
+alertcondition(chartShortSignal, title="Chart Stock - SHORT TRIGGER", message="Fresh SHORT trigger on {{ticker}} at {{close}}.")
+
+//=====================================================================
+// 5. WATCHLIST - EXACTLY 40 NSE SYMBOLS
+//=====================================================================
+
+
+var string[] watchlist = array.from("NSE:HAL", "NSE:LT", "NSE:BAJAJFINSV", "NSE:NATIONALUM", "NSE:HDFCBANK", "NSE:ICICIBANK", "NSE:SBIN", "NSE:KOTAKBANK", "NSE:AXISBANK", "NSE:RELIANCE", "NSE:TCS", "NSE:INFY", "NSE:BHARTIARTL", "NSE:ITC", "NSE:MARUTI", "NSE:ULTRACEMCO", "NSE:TITAN", "NSE:BAJFINANCE", "NSE:ADANIENT", "NSE:ADANIPORTS", "NSE:SUNPHARMA", "NSE:NTPC", "NSE:POWERGRID", "NSE:ONGC", "NSE:COALINDIA", "NSE:WIPRO", "NSE:HCLTECH", "NSE:TECHM", "NSE:LTIM", "NSE:ASIANPAINT", "NSE:BAJAJ-AUTO", "NSE:BEL", "NSE:TATASTEEL", "NSE:JSWSTEEL", "NSE:GRASIM", "NSE:INDUSINDBK", "NSE:DRREDDY", "NSE:CIPLA", "NSE:EICHERMOT", "NSE:APOLLOHOSP")
+
+
+//=====================================================================
+// 6. DASHBOARD
+//=====================================================================
+
+var table dashboard = table.new(position.top_right, 3, 41, frame_color=color.gray, frame_width=1, border_width=1)
+
+// Prevent repeated dynamic alerts on multiple chart updates.
+varip array<int> lastAlertKey = array.new_int(40, na)
+
+if barstate.islast
+
+    if showDashboard
+
+        table.cell(dashboard, 0, 0, "WATCHLIST", bgcolor=color.rgb(25, 40, 60), text_color=color.white, text_size=size.small)
+
+        table.cell(dashboard, 1, 0, "STATUS", bgcolor=color.rgb(25, 40, 60), text_color=color.white, text_size=size.small)
+
+        table.cell(dashboard, 2, 0, "TIME (IST)", bgcolor=color.rgb(25, 40, 60), text_color=color.white, text_size=size.small)
+
+    else
+
+        table.clear(dashboard, 0, 0, 2, 40)
+
+    // Temporary arrays for dashboard sorting.
+    array<int> sortKeys = array.new_int(0)
+    array<string> stockNames = array.new_string(0)
+    array<int> stockStatuses = array.new_int(0)
+    array<int> stockTimes = array.new_int(0)
+
+    //=============================================================
+    // ONE DAILY REQUEST PER STOCK.
+    // 40 requests x 3 returned tuple elements = 120.
+    //=============================================================
+
+    if showDashboard or enableWatchlistAlerts
+
+        for i = 0 to array.size(watchlist) - 1
+
+            string tickerId = array.get(watchlist, i)
+
+            [scanClose, packedRaw, signalTime] = request.security(tickerId, "D", f_scanDaily(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+
+            bool hasData = not na(scanClose) and not na(packedRaw)
+
+            int packedState = hasData ? packedRaw : 0
+
+            int statusCode = int(packedState / 10000)
+
+            int remaining = packedState - statusCode * 10000
+
+            int statusAge = int(remaining / 10)
+
+            int eventCode = remaining - statusAge * 10
+
+            string stockName = str.replace(tickerId, "NSE:", "")
+
+            // Status labels.
+            string statusText = statusCode == 3 ? "LONG NOW" : statusCode == 2 ? "AT POA" : statusCode == 1 ? "SHORT NOW" : "—"
+
+            if not hasData
+                statusText := "—"
+
+            // Priority:
+            // LONG NOW > AT POA > SHORT NOW > —
+            //
+            // Within each category, the newest event appears first.
+
+            int sortKey = statusCode * 100 + (statusCode == 0 ? 0 : 99 - statusAge)
+
+            if not hasData
+                sortKey := 0
+
+            array.push(sortKeys, sortKey)
+            array.push(stockNames, stockName)
+            array.push(stockStatuses, hasData ? statusCode : 0)
+            array.push(stockTimes, hasData ? signalTime : na)
+
+            //=====================================================
+            // DYNAMIC WATCHLIST ALERTS
+            //=====================================================
+
+            if enableWatchlistAlerts and barstate.isrealtime and hasData and eventCode != 0 and not na(signalTime)
+
+                int currentAlertKey = signalTime * 10 + eventCode
+
+                int previousAlertKey = array.get(lastAlertKey, i)
+
+                if na(previousAlertKey) or currentAlertKey != previousAlertKey
+
+                    array.set(lastAlertKey, i, currentAlertKey)
+
+                    string message = ""
+
+                    if eventCode == 1
+                        message := "AT POA | BULLISH SUPPORT | " + stockName
+
+                    else if eventCode == 2
+                        message := "AT POA | BEARISH RESISTANCE | " + stockName
+
+                    else if eventCode == 3
+                        message := "LONG TRIGGER | " + stockName
+
+                    else if eventCode == 4
+                        message := "SHORT TRIGGER | " + stockName
+
+                    message := message + " | Price: " + str.tostring(scanClose, format.mintick) + " | Time IST: " + str.format_time(signalTime, "dd-MMM-yyyy HH:mm", "Asia/Kolkata")
+
+                    alert(message, alert.freq_all)
+
+    //=============================================================
+    // SORT WATCHLIST BY PRIORITY AND FRESHNESS
+    //=============================================================
+
+    if showDashboard
+
+        array<int> sortedIndices = array.sort_indices(sortKeys, order.descending)
+
+        for row = 0 to array.size(sortedIndices) - 1
+
+            int originalIndex = array.get(sortedIndices, row)
+
+            string displayName = array.get(stockNames, originalIndex)
+
+            int displayStatus = array.get(stockStatuses, originalIndex)
+
+            int displayTime = array.get(stockTimes, originalIndex)
+
+            string displayStatusText = displayStatus == 3 ? "LONG NOW" : displayStatus == 2 ? "AT POA" : displayStatus == 1 ? "SHORT NOW" : "—"
+
+            color displayStatusColor = displayStatus == 3 ? color.rgb(0, 255, 65) : displayStatus == 2 ? color.rgb(255, 190, 0) : displayStatus == 1 ? color.rgb(255, 35, 35) : color.rgb(115, 115, 115)
+
+            string displayTimeText = na(displayTime) ? "—" : str.format_time(displayTime, "dd-MMM HH:mm", "Asia/Kolkata")
+
+            table.cell(dashboard, 0, row + 1, displayName, bgcolor=color.new(color.black, 5), text_color=color.white, text_size=size.tiny, text_halign=text.align_left)
+
+            table.cell(dashboard, 1, row + 1, displayStatusText, bgcolor=color.new(color.black, 5), text_color=displayStatusColor, text_size=size.tiny)
+
+            table.cell(dashboard, 2, row + 1, displayTimeText, bgcolor=color.new(color.black, 5), text_color=color.white, text_size=size.tiny)
+
+//=====================================================================
+// 7. END
+//=====================================================================
